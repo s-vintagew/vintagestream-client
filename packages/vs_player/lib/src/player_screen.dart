@@ -10,6 +10,8 @@ import 'package:screen_brightness/screen_brightness.dart';
 import 'package:volume_controller/volume_controller.dart';
 import 'package:vs_core/vs_core.dart';
 
+import 'room_rail.dart';
+
 class PlayerScreen extends StatefulWidget {
   /// Library / server title playback.
   const PlayerScreen({
@@ -20,6 +22,7 @@ class PlayerScreen extends StatefulWidget {
     required this.progress,
     this.settings,
     this.enableEdgeGestures = false,
+    this.roomCode,
   }) : streamUrl = null;
 
   /// Direct network URL playback (mpv-style open).
@@ -30,8 +33,9 @@ class PlayerScreen extends StatefulWidget {
     required this.progress,
     this.settings,
     this.enableEdgeGestures = false,
-  })  : mediaId = null,
-        api = null;
+  }) : mediaId = null,
+       api = null,
+       roomCode = null;
 
   final String? mediaId;
   final String? streamUrl;
@@ -42,6 +46,9 @@ class PlayerScreen extends StatefulWidget {
 
   /// Left vertical swipe = brightness, right = volume (Android).
   final bool enableEdgeGestures;
+
+  /// Watch-together room. Null for solo playback.
+  final String? roomCode;
 
   bool get isNetworkStream => streamUrl != null && streamUrl!.isNotEmpty;
 
@@ -62,6 +69,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   bool _showUi = true;
   bool _ready = false;
   bool _landscapeLocked = true;
+
   /// Blocks taps/gestures until the user unlocks (accidental-touch guard).
   bool _controlsLocked = false;
   bool _showUnlockHint = false;
@@ -72,6 +80,37 @@ class _PlayerScreenState extends State<PlayerScreen> {
   double _subtitleSize = AppSettings.defaultSubtitleSize;
   double _subtitleBottom = AppSettings.defaultSubtitleBottom;
   String _videoFitMode = AppSettings.defaultVideoFit;
+
+  WatchRoom? _room;
+  String? _roomError;
+  String? _roomClosed;
+  bool _isRoomHost = false;
+  bool _showRoomMembers = false;
+  bool _syncBusy = false;
+  bool _codeCopied = false;
+  bool _applyingRemote = false;
+  int _applyGen = 0;
+  bool _roomLeft = false;
+  bool _disposed = false;
+  int _lastSyncAt = 0;
+  Timer? _heartbeatTimer;
+  Timer? _hostPublishTimer;
+  Timer? _copyTimer;
+  StreamSubscription<bool>? _playingSub;
+
+  static const _roomDriftSec = 2.5;
+
+  String? get _roomCode {
+    final raw = widget.roomCode?.trim().toUpperCase() ?? '';
+    if (raw.isEmpty) return null;
+    return raw;
+  }
+
+  bool get _inRoom => _roomCode != null;
+
+  /// Guests follow the host until the room ends or join fails.
+  bool get _playbackLocked =>
+      _inRoom && !_isRoomHost && _roomClosed == null && _roomError == null;
 
   _PanGesture _panGesture = _PanGesture.none;
   double _gestureLevel = 0;
@@ -84,6 +123,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Duration _seekDelta = Duration.zero;
 
   static const _rates = [0.75, 1.0, 1.25, 1.5, 2.0];
+
   /// Full-width horizontal drag covers this much seek time (mpv-style scrub).
   static const _seekWindow = Duration(seconds: 90);
   static const _axisLockPx = 12.0;
@@ -112,6 +152,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
       ),
     );
     _controller = VideoController(_player);
+    _playingSub = _player.stream.playing.listen((playing) {
+      if (!_inRoom || !_isRoomHost || _applyingRemote || _disposed) return;
+      unawaited(_publishRoom(playing: playing));
+    });
     if (_edgeGesturesActive) {
       VolumeController.instance.showSystemUI = false;
     }
@@ -160,7 +204,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       final progressKey = widget.progressKey;
       final resume = widget.progress.getPosition(progressKey);
       await _player.open(Media(url), play: true);
-      if (resume != null && resume.inSeconds > 5) {
+      if (!_inRoom && resume != null && resume.inSeconds > 5) {
         await _player.seek(resume);
       }
 
@@ -174,6 +218,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _applySubtitlePadding();
       });
+      if (_inRoom) unawaited(_bootRoom());
       _bumpUi();
     } catch (err) {
       if (!mounted) return;
@@ -227,9 +272,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   Future<void> _skip(int seconds) async {
+    if (_playbackLocked) return;
     final next = _player.state.position + Duration(seconds: seconds);
     final clamped = next < Duration.zero ? Duration.zero : next;
     await _player.seek(clamped);
+    unawaited(_publishRoom(playing: _player.state.playing, position: clamped));
     _bumpUi();
   }
 
@@ -284,6 +331,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
       if (adx < _axisLockPx && ady < _axisLockPx) return;
 
       if (adx >= ady) {
+        if (_playbackLocked) {
+          _panGesture = _PanGesture.none;
+          return;
+        }
         _panGesture = _PanGesture.seek;
         setState(() {});
       } else if (_edgeGesturesActive) {
@@ -299,12 +350,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
       final duration = _player.state.duration;
       final windowMs = duration.inMilliseconds > 0
           ? (_seekWindow.inMilliseconds < duration.inMilliseconds
-              ? _seekWindow.inMilliseconds
-              : duration.inMilliseconds)
+                ? _seekWindow.inMilliseconds
+                : duration.inMilliseconds)
           : _seekWindow.inMilliseconds;
       final deltaMs = ((_gestureAccumDx / size.width) * windowMs).round();
       final startMs = _seekStart.inMilliseconds;
-      final maxMs = duration.inMilliseconds > 0 ? duration.inMilliseconds : startMs + windowMs;
+      final maxMs = duration.inMilliseconds > 0
+          ? duration.inMilliseconds
+          : startMs + windowMs;
       final targetMs = (startMs + deltaMs).clamp(0, maxMs);
       _seekDelta = Duration(milliseconds: deltaMs);
       _seekTarget = Duration(milliseconds: targetMs);
@@ -312,7 +365,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
       return;
     }
 
-    if (_panGesture == _PanGesture.brightness || _panGesture == _PanGesture.volume) {
+    if (_panGesture == _PanGesture.brightness ||
+        _panGesture == _PanGesture.volume) {
       final delta = -_gestureAccumDy / (size.height * 0.5);
       final next = (_gestureStartLevel + delta).clamp(0.0, 1.0);
       _gestureLevel = next;
@@ -328,8 +382,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   Future<void> _onPanEnd(DragEndDetails details) async {
-    if (_panGesture == _PanGesture.seek) {
+    if (_panGesture == _PanGesture.seek && !_playbackLocked) {
       await _player.seek(_seekTarget);
+      unawaited(
+        _publishRoom(playing: _player.state.playing, position: _seekTarget),
+      );
       _bumpUi();
     }
     if (_panGesture != _PanGesture.none) {
@@ -345,7 +402,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
       backgroundColor: const Color(0xFF16161A),
       builder: (context) => ListView(
         children: [
-          const ListTile(title: Text('Audio track', style: TextStyle(fontWeight: FontWeight.w700))),
+          const ListTile(
+            title: Text(
+              'Audio track',
+              style: TextStyle(fontWeight: FontWeight.w700),
+            ),
+          ),
           ...tracks.map(
             (t) => ListTile(
               title: Text(_audioLabel(t)),
@@ -361,7 +423,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (selected != null) await _player.setAudioTrack(selected);
   }
 
-  EdgeInsets get _subtitlePadding => EdgeInsets.fromLTRB(16, 0, 16, _subtitleBottom);
+  EdgeInsets get _subtitlePadding =>
+      EdgeInsets.fromLTRB(16, 0, 16, _subtitleBottom);
 
   BoxFit get _videoFit {
     switch (_videoFitMode) {
@@ -400,21 +463,21 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   SubtitleViewConfiguration get _subtitleConfig => SubtitleViewConfiguration(
-        style: TextStyle(
-          height: 1.4,
-          fontSize: _subtitleSize,
-          letterSpacing: 0,
-          wordSpacing: 0,
-          color: const Color(0xffffffff),
-          fontWeight: FontWeight.w600,
-          shadows: const [
-            Shadow(offset: Offset(0, 1), blurRadius: 3, color: Color(0xCC000000)),
-            Shadow(offset: Offset(1, 1), blurRadius: 2, color: Color(0x99000000)),
-            Shadow(offset: Offset(-1, 0), blurRadius: 2, color: Color(0x66000000)),
-          ],
-        ),
-        padding: _subtitlePadding,
-      );
+    style: TextStyle(
+      height: 1.4,
+      fontSize: _subtitleSize,
+      letterSpacing: 0,
+      wordSpacing: 0,
+      color: const Color(0xffffffff),
+      fontWeight: FontWeight.w600,
+      shadows: const [
+        Shadow(offset: Offset(0, 1), blurRadius: 3, color: Color(0xCC000000)),
+        Shadow(offset: Offset(1, 1), blurRadius: 2, color: Color(0x99000000)),
+        Shadow(offset: Offset(-1, 0), blurRadius: 2, color: Color(0x66000000)),
+      ],
+    ),
+    padding: _subtitlePadding,
+  );
 
   void _applySubtitlePadding() {
     _videoKey.currentState?.setSubtitleViewPadding(
@@ -424,14 +487,19 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   Future<void> _setSubtitleSize(double value) async {
-    final clamped = value.clamp(AppSettings.minSubtitleSize, AppSettings.maxSubtitleSize);
+    final clamped = value.clamp(
+      AppSettings.minSubtitleSize,
+      AppSettings.maxSubtitleSize,
+    );
     setState(() => _subtitleSize = clamped);
     await widget.settings?.setSubtitleFontSize(clamped);
   }
 
   Future<void> _setSubtitleBottom(double value) async {
-    final clamped =
-        value.clamp(AppSettings.minSubtitleBottom, AppSettings.maxSubtitleBottom);
+    final clamped = value.clamp(
+      AppSettings.minSubtitleBottom,
+      AppSettings.maxSubtitleBottom,
+    );
     setState(() => _subtitleBottom = clamped);
     // media_kit caches subtitle padding in SubtitleViewState; config rebuild alone
     // does not move text — must call setSubtitleViewPadding.
@@ -454,7 +522,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
           shrinkWrap: true,
           children: [
             const ListTile(
-              title: Text('Video size', style: TextStyle(fontWeight: FontWeight.w700)),
+              title: Text(
+                'Video size',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
             ),
             for (final mode in [
               AppSettings.videoFitFit,
@@ -466,22 +537,22 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   mode == AppSettings.videoFitCrop
                       ? Icons.crop
                       : mode == AppSettings.videoFitStretch
-                          ? Icons.open_in_full
-                          : Icons.fit_screen,
+                      ? Icons.open_in_full
+                      : Icons.fit_screen,
                 ),
                 title: Text(
                   mode == AppSettings.videoFitCrop
                       ? 'Crop'
                       : mode == AppSettings.videoFitStretch
-                          ? 'Stretch'
-                          : 'Fit screen',
+                      ? 'Stretch'
+                      : 'Fit screen',
                 ),
                 subtitle: Text(
                   mode == AppSettings.videoFitCrop
                       ? 'Fill the screen; edges may be cut off'
                       : mode == AppSettings.videoFitStretch
-                          ? 'Fill the screen; may distort aspect'
-                          : 'Show the whole frame; may letterbox',
+                      ? 'Fill the screen; may distort aspect'
+                      : 'Show the whole frame; may letterbox',
                   style: const TextStyle(color: Colors.white54, fontSize: 12),
                 ),
                 trailing: _videoFitMode == mode
@@ -511,7 +582,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
       final api = widget.api;
       final mediaId = widget.mediaId;
       if (api == null || mediaId == null) return;
-      final uri = api.urls.subtitleFile(mediaId, selected.sidecar!.index).toString();
+      final uri = api.urls
+          .subtitleFile(mediaId, selected.sidecar!.index)
+          .toString();
       await _player.setSubtitleTrack(
         SubtitleTrack.uri(uri, title: selected.sidecar!.label),
       );
@@ -551,8 +624,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       value: _subtitleSize,
                       min: AppSettings.minSubtitleSize,
                       max: AppSettings.maxSubtitleSize,
-                      divisions: (AppSettings.maxSubtitleSize - AppSettings.minSubtitleSize)
-                          .round(),
+                      divisions:
+                          (AppSettings.maxSubtitleSize -
+                                  AppSettings.minSubtitleSize)
+                              .round(),
                       activeColor: const Color(0xFFE50914),
                       inactiveColor: Colors.white24,
                       onChanged: (value) {
@@ -572,7 +647,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       min: AppSettings.minSubtitleBottom,
                       max: AppSettings.maxSubtitleBottom,
                       divisions:
-                          ((AppSettings.maxSubtitleBottom - AppSettings.minSubtitleBottom) / 4)
+                          ((AppSettings.maxSubtitleBottom -
+                                      AppSettings.minSubtitleBottom) /
+                                  4)
                               .round(),
                       activeColor: const Color(0xFFE50914),
                       inactiveColor: Colors.white24,
@@ -585,26 +662,34 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       padding: EdgeInsets.fromLTRB(16, 0, 16, 8),
                       child: Text(
                         'Higher position moves subtitles up from the bottom edge.',
-                        style: TextStyle(color: Colors.white54, fontSize: 12, height: 1.35),
+                        style: TextStyle(
+                          color: Colors.white54,
+                          fontSize: 12,
+                          height: 1.35,
+                        ),
                       ),
                     ),
                     const Divider(height: 1),
                     ListTile(
                       title: const Text('Off'),
-                      trailing: _player.state.track.subtitle.id == 'no' &&
+                      trailing:
+                          _player.state.track.subtitle.id == 'no' &&
                               _activeSidecar == null
                           ? const Icon(Icons.check, color: Color(0xFFE50914))
                           : null,
-                      onTap: () => Navigator.pop(context, const _SubChoice.off()),
+                      onTap: () =>
+                          Navigator.pop(context, const _SubChoice.off()),
                     ),
                     ...embedded.map(
                       (t) => ListTile(
                         title: Text(_subLabel(t)),
-                        trailing: identical(_player.state.track.subtitle, t) &&
+                        trailing:
+                            identical(_player.state.track.subtitle, t) &&
                                 _activeSidecar == null
                             ? const Icon(Icons.check, color: Color(0xFFE50914))
                             : null,
-                        onTap: () => Navigator.pop(context, _SubChoice.embedded(t)),
+                        onTap: () =>
+                            Navigator.pop(context, _SubChoice.embedded(t)),
                       ),
                     ),
                     ..._sidecarSubs.map(
@@ -613,7 +698,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         trailing: _activeSidecar == t.index.toString()
                             ? const Icon(Icons.check, color: Color(0xFFE50914))
                             : null,
-                        onTap: () => Navigator.pop(context, _SubChoice.sidecar(t)),
+                        onTap: () =>
+                            Navigator.pop(context, _SubChoice.sidecar(t)),
                       ),
                     ),
                     const SizedBox(height: 8),
@@ -645,10 +731,258 @@ class _PlayerScreenState extends State<PlayerScreen> {
     return parts.isEmpty ? 'Subtitle ${t.id}' : parts.join(' · ');
   }
 
+  Future<void> _bootRoom() async {
+    final api = widget.api;
+    final settings = widget.settings;
+    final code = _roomCode;
+    if (api == null || settings == null || code == null || _disposed) return;
+    try {
+      final name = await settings.ensureDisplayName();
+      final room = await api.joinWatchRoom(
+        code: code,
+        deviceId: settings.deviceId,
+        name: name,
+      );
+      if (!mounted || _disposed) return;
+      setState(() {
+        _room = room;
+        _isRoomHost = room.hostDeviceId == settings.deviceId;
+        _roomError = null;
+        _roomClosed = null;
+        _lastSyncAt = room.syncAt;
+      });
+      _applyRoomSnapshot(room);
+      _heartbeatTimer?.cancel();
+      _hostPublishTimer?.cancel();
+      _heartbeatTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        unawaited(_heartbeat());
+      });
+      if (_isRoomHost && _player.state.playing) {
+        unawaited(_publishRoom(playing: true));
+      }
+      _hostPublishTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+        if (!_isRoomHost || !_player.state.playing || _applyingRemote) return;
+        unawaited(_publishRoom(playing: true));
+      });
+    } on ApiException catch (err) {
+      if (!mounted) return;
+      setState(() => _roomError = err.message);
+    } catch (err) {
+      if (!mounted) return;
+      setState(() => _roomError = err.toString());
+    }
+  }
+
+  Future<void> _heartbeat() async {
+    final api = widget.api;
+    final settings = widget.settings;
+    final code = _roomCode;
+    if (api == null ||
+        settings == null ||
+        code == null ||
+        _roomClosed != null ||
+        _disposed) {
+      return;
+    }
+    try {
+      final snap = await api.heartbeatWatchRoom(
+        code: code,
+        deviceId: settings.deviceId,
+        positionMs: _player.state.position.inMilliseconds,
+      );
+      if (!mounted || _disposed || _roomClosed != null) return;
+      setState(() {
+        _room = snap;
+        _isRoomHost = snap.hostDeviceId == settings.deviceId;
+        _roomError = null;
+      });
+      _applyRoomSnapshot(snap);
+    } on ApiException catch (err) {
+      if (err.status == 404 || err.status == 403) {
+        _markRoomEnded(
+          err.message.isEmpty ? 'Host left — room closed' : err.message,
+        );
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _publishRoom({
+    bool? playing,
+    Duration? position,
+    bool force = false,
+  }) async {
+    final api = widget.api;
+    final settings = widget.settings;
+    final code = _roomCode;
+    if (api == null || settings == null || code == null || !_isRoomHost) return;
+    if (_applyingRemote && !force) return;
+    final isPlaying = playing ?? _player.state.playing;
+    final positionMs = (position ?? _player.state.position).inMilliseconds;
+    try {
+      final snap = await api.postWatchRoomState(
+        code: code,
+        deviceId: settings.deviceId,
+        playing: isPlaying,
+        positionMs: positionMs < 0 ? 0 : positionMs,
+      );
+      if (!mounted || _disposed) return;
+      setState(() => _room = snap);
+    } on ApiException catch (err) {
+      if (err.status == 404 || err.status == 403) {
+        _markRoomEnded(err.message.isEmpty ? 'Room ended' : err.message);
+      }
+    } catch (_) {}
+  }
+
+  void _applyRoomSnapshot(WatchRoom snap, {bool force = false}) {
+    if (_disposed) return;
+    if (_applyingRemote && !force) return;
+    final isSync = force || snap.syncAt > _lastSyncAt;
+    if (!isSync && _isRoomHost) return;
+    if (snap.syncAt > _lastSyncAt) _lastSyncAt = snap.syncAt;
+
+    final targetSec = isSync
+        ? snap.positionMs / 1000.0
+        : _expectedRoomSeconds(snap);
+    final currentSec = _player.state.position.inMilliseconds / 1000.0;
+    final drift = (currentSec - targetSec).abs();
+    final shouldSeek =
+        isSync || (snap.playing ? drift > _roomDriftSec : drift > 0.75);
+
+    _applyingRemote = true;
+    final gen = ++_applyGen;
+    if (shouldSeek) {
+      final ms = (targetSec * 1000).round();
+      unawaited(_player.seek(Duration(milliseconds: ms < 0 ? 0 : ms)));
+    }
+    final playing = _player.state.playing;
+    if (snap.playing && !playing) {
+      unawaited(_player.play());
+    } else if (!snap.playing && playing) {
+      unawaited(_player.pause());
+    }
+    Timer(const Duration(milliseconds: 400), () {
+      if (gen == _applyGen) _applyingRemote = false;
+    });
+  }
+
+  double _expectedRoomSeconds(WatchRoom snap) {
+    var sec = snap.positionMs / 1000.0;
+    if (snap.playing) {
+      final lagMs = snap.serverNow - snap.updatedAt;
+      if (lagMs > 0) sec += lagMs / 1000.0;
+    }
+    return sec < 0 ? 0 : sec;
+  }
+
+  void _markRoomEnded(String message) {
+    _heartbeatTimer?.cancel();
+    _hostPublishTimer?.cancel();
+    if (!mounted || _disposed) return;
+    setState(() {
+      _roomClosed = message;
+      _room = null;
+      _isRoomHost = false;
+      _showRoomMembers = true;
+    });
+  }
+
+  Future<void> _syncRoom() async {
+    final api = widget.api;
+    final settings = widget.settings;
+    final code = _roomCode;
+    if (api == null ||
+        settings == null ||
+        code == null ||
+        _syncBusy ||
+        _roomClosed != null) {
+      return;
+    }
+    setState(() => _syncBusy = true);
+    try {
+      await api.heartbeatWatchRoom(
+        code: code,
+        deviceId: settings.deviceId,
+        positionMs: _player.state.position.inMilliseconds,
+      );
+      final snap = await api.syncWatchRoom(
+        code: code,
+        deviceId: settings.deviceId,
+      );
+      if (!mounted || _disposed) return;
+      final host = snap.hostDeviceId == settings.deviceId;
+      setState(() {
+        _room = snap;
+        _isRoomHost = host;
+        _roomError = null;
+      });
+      _applyRoomSnapshot(snap, force: true);
+      if (host) {
+        await _publishRoom(
+          playing: snap.playing,
+          position: Duration(milliseconds: snap.positionMs),
+          force: true,
+        );
+      }
+    } on ApiException catch (err) {
+      if (err.status == 404 || err.status == 403) {
+        _markRoomEnded(err.message.isEmpty ? 'Room ended' : err.message);
+      } else if (mounted) {
+        setState(() {
+          _roomError = err.message;
+          _showRoomMembers = true;
+        });
+      }
+    } catch (err) {
+      if (mounted) {
+        setState(() {
+          _roomError = 'Sync failed';
+          _showRoomMembers = true;
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _syncBusy = false);
+    }
+  }
+
+  Future<void> _copyRoomCode() async {
+    final code = _roomCode;
+    if (code == null) return;
+    await Clipboard.setData(ClipboardData(text: code));
+    if (!mounted) return;
+    setState(() => _codeCopied = true);
+    _copyTimer?.cancel();
+    _copyTimer = Timer(const Duration(milliseconds: 1500), () {
+      if (!mounted) return;
+      setState(() => _codeCopied = false);
+    });
+  }
+
+  void _leaveRoom() {
+    _leaveRoomQuietly();
+    Navigator.of(context).maybePop();
+  }
+
+  void _leaveRoomQuietly() {
+    if (_roomLeft) return;
+    final code = _roomCode;
+    final api = widget.api;
+    final settings = widget.settings;
+    if (code == null || api == null || settings == null) return;
+    _roomLeft = true;
+    unawaited(api.leaveWatchRoom(code: code, deviceId: settings.deviceId));
+  }
+
   @override
   void dispose() {
+    _disposed = true;
     _hideTimer?.cancel();
+    _heartbeatTimer?.cancel();
+    _hostPublishTimer?.cancel();
+    _copyTimer?.cancel();
     _posSub?.cancel();
+    _playingSub?.cancel();
+    _leaveRoomQuietly();
     final pos = _player.state.position;
     final duration = _player.state.duration;
     unawaited(widget.progress.savePosition(widget.progressKey, pos, duration));
@@ -669,7 +1003,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
           ? Center(
               child: Padding(
                 padding: const EdgeInsets.all(24),
-                child: Text(_error!, style: const TextStyle(color: Colors.white70), textAlign: TextAlign.center),
+                child: Text(
+                  _error!,
+                  style: const TextStyle(color: Colors.white70),
+                  textAlign: TextAlign.center,
+                ),
               ),
             )
           : GestureDetector(
@@ -680,10 +1018,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   _showUnlockTemporarily();
                   return;
                 }
-                if (_panGesture != _PanGesture.none && _panGesture != _PanGesture.undecided) {
+                if (_panGesture != _PanGesture.none &&
+                    _panGesture != _PanGesture.undecided) {
                   return;
                 }
                 final width = MediaQuery.sizeOf(context).width;
+                if (_playbackLocked) {
+                  _bumpUi();
+                  return;
+                }
                 if (details.localPosition.dx < width / 3) {
                   _skip(-10);
                 } else if (details.localPosition.dx > width * 2 / 3) {
@@ -712,7 +1055,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     subtitleViewConfiguration: _subtitleConfig,
                   ),
                   if (!_ready)
-                    const Center(child: CircularProgressIndicator(color: Color(0xFFE50914))),
+                    const Center(
+                      child: CircularProgressIndicator(
+                        color: Color(0xFFE50914),
+                      ),
+                    ),
                   if (!_controlsLocked &&
                       (_panGesture == _PanGesture.seek ||
                           _panGesture == _PanGesture.brightness ||
@@ -720,6 +1067,22 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     _buildGestureHud(),
                   if (_showUi && !_controlsLocked) _buildOverlay(),
                   if (_controlsLocked && _showUnlockHint) _buildUnlockHint(),
+                  if (_inRoom)
+                    RoomRail(
+                      code: _roomCode!,
+                      isHost: _isRoomHost,
+                      room: _room,
+                      showMembers: _showRoomMembers,
+                      syncBusy: _syncBusy,
+                      copied: _codeCopied,
+                      error: _roomError,
+                      closed: _roomClosed,
+                      onCopy: _copyRoomCode,
+                      onToggleMembers: () =>
+                          setState(() => _showRoomMembers = !_showRoomMembers),
+                      onSync: _roomClosed == null ? _syncRoom : null,
+                      onLeave: _leaveRoom,
+                    ),
                 ],
               ),
             ),
@@ -747,7 +1110,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     SizedBox(width: 10),
                     Text(
                       'Unlock',
-                      style: TextStyle(color: Colors.white, fontWeight: FontWeight.w700),
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
                   ],
                 ),
@@ -777,7 +1143,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Icon(
-                    _seekDelta.isNegative ? Icons.fast_rewind : Icons.fast_forward,
+                    _seekDelta.isNegative
+                        ? Icons.fast_rewind
+                        : Icons.fast_forward,
                     color: Colors.white,
                   ),
                   const SizedBox(width: 10),
@@ -830,7 +1198,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
               ),
             ),
             const SizedBox(width: 12),
-            Text('$pct%', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700)),
+            Text(
+              '$pct%',
+              style: const TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
           ],
         ),
       ),
@@ -853,9 +1227,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 final playing = playingSnap.data ?? false;
                 final pos = posSnap.data ?? Duration.zero;
                 final dur = durSnap.data ?? Duration.zero;
-                final maxMs = dur.inMilliseconds <= 0 ? 1.0 : dur.inMilliseconds.toDouble();
+                final maxMs = dur.inMilliseconds <= 0
+                    ? 1.0
+                    : dur.inMilliseconds.toDouble();
                 final posMs = pos.inMilliseconds.toDouble();
-                final sliderValue = posMs < 0 ? 0.0 : (posMs > maxMs ? maxMs : posMs);
+                final sliderValue = posMs < 0
+                    ? 0.0
+                    : (posMs > maxMs ? maxMs : posMs);
                 return SafeArea(
                   child: Column(
                     children: [
@@ -863,74 +1241,131 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         children: [
                           IconButton(
                             onPressed: () => Navigator.of(context).maybePop(),
-                            icon: const Icon(Icons.arrow_back, color: Colors.white),
+                            icon: const Icon(
+                              Icons.arrow_back,
+                              color: Colors.white,
+                            ),
                           ),
                           Expanded(
                             child: Text(
                               widget.title,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700),
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w700,
+                              ),
                             ),
                           ),
                           IconButton(
-                            tooltip: _landscapeLocked ? 'Unlock rotation' : 'Lock landscape',
+                            tooltip: _landscapeLocked
+                                ? 'Unlock rotation'
+                                : 'Lock landscape',
                             onPressed: _toggleOrientationLock,
                             icon: Icon(
-                              _landscapeLocked ? Icons.screen_lock_rotation : Icons.screen_rotation,
+                              _landscapeLocked
+                                  ? Icons.screen_lock_rotation
+                                  : Icons.screen_rotation,
                               color: Colors.white,
                             ),
                           ),
                           IconButton(
                             tooltip: 'Audio',
                             onPressed: _pickAudio,
-                            icon: const Icon(Icons.audiotrack, color: Colors.white),
+                            icon: const Icon(
+                              Icons.audiotrack,
+                              color: Colors.white,
+                            ),
                           ),
                           IconButton(
                             tooltip: 'Subtitles',
                             onPressed: _pickSubtitle,
-                            icon: const Icon(Icons.subtitles, color: Colors.white),
+                            icon: const Icon(
+                              Icons.subtitles,
+                              color: Colors.white,
+                            ),
                           ),
                           PopupMenuButton<double>(
                             tooltip: 'Speed',
+                            enabled: !_playbackLocked,
                             initialValue: _rate,
                             onSelected: _setRate,
                             itemBuilder: (context) => _rates
-                                .map((r) => PopupMenuItem(value: r, child: Text('${r}x')))
+                                .map(
+                                  (r) => PopupMenuItem(
+                                    value: r,
+                                    child: Text('${r}x'),
+                                  ),
+                                )
                                 .toList(),
                             child: Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 12),
-                              child: Text('${_rate}x', style: const TextStyle(color: Colors.white)),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                              ),
+                              child: Text(
+                                '${_rate}x',
+                                style: const TextStyle(color: Colors.white),
+                              ),
                             ),
                           ),
                         ],
                       ),
                       const Spacer(),
+                      if (_playbackLocked)
+                        const Padding(
+                          padding: EdgeInsets.only(bottom: 8),
+                          child: Text(
+                            'Host controls playback',
+                            style: TextStyle(
+                              color: Colors.white70,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
                       Row(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
                           IconButton(
                             iconSize: 36,
-                            onPressed: () => _skip(-10),
-                            icon: const Icon(Icons.replay_10, color: Colors.white),
+                            onPressed: _playbackLocked
+                                ? null
+                                : () => _skip(-10),
+                            icon: Icon(
+                              Icons.replay_10,
+                              color: _playbackLocked
+                                  ? Colors.white38
+                                  : Colors.white,
+                            ),
                           ),
                           const SizedBox(width: 16),
                           IconButton(
                             iconSize: 56,
-                            onPressed: () {
-                              _player.playOrPause();
-                              _bumpUi();
-                            },
+                            onPressed: _playbackLocked
+                                ? null
+                                : () {
+                                    _player.playOrPause();
+                                    _bumpUi();
+                                  },
                             icon: Icon(
-                              playing ? Icons.pause_circle_filled : Icons.play_circle_filled,
-                              color: Colors.white,
+                              playing
+                                  ? Icons.pause_circle_filled
+                                  : Icons.play_circle_filled,
+                              color: _playbackLocked
+                                  ? Colors.white38
+                                  : Colors.white,
                             ),
                           ),
                           const SizedBox(width: 16),
                           IconButton(
                             iconSize: 36,
-                            onPressed: () => _skip(10),
-                            icon: const Icon(Icons.forward_10, color: Colors.white),
+                            onPressed: _playbackLocked ? null : () => _skip(10),
+                            icon: Icon(
+                              Icons.forward_10,
+                              color: _playbackLocked
+                                  ? Colors.white38
+                                  : Colors.white,
+                            ),
                           ),
                         ],
                       ),
@@ -941,7 +1376,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
                             IconButton(
                               tooltip: 'Lock controls',
                               onPressed: _lockControls,
-                              icon: const Icon(Icons.lock_outline, color: Colors.white),
+                              icon: const Icon(
+                                Icons.lock_outline,
+                                color: Colors.white,
+                              ),
                             ),
                             const Spacer(),
                             IconButton(
@@ -956,20 +1394,48 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
                         child: Row(
                           children: [
-                            Text(_fmt(pos), style: const TextStyle(color: Colors.white70, fontSize: 12)),
+                            Text(
+                              _fmt(pos),
+                              style: const TextStyle(
+                                color: Colors.white70,
+                                fontSize: 12,
+                              ),
+                            ),
                             Expanded(
                               child: Slider(
                                 value: sliderValue,
                                 max: maxMs,
                                 activeColor: const Color(0xFFE50914),
                                 inactiveColor: Colors.white24,
-                                onChanged: (value) {
-                                  _player.seek(Duration(milliseconds: value.round()));
-                                  _bumpUi();
-                                },
+                                onChanged: _playbackLocked
+                                    ? null
+                                    : (value) {
+                                        _player.seek(
+                                          Duration(milliseconds: value.round()),
+                                        );
+                                        _bumpUi();
+                                      },
+                                onChangeEnd: _playbackLocked
+                                    ? null
+                                    : (value) {
+                                        unawaited(
+                                          _publishRoom(
+                                            playing: _player.state.playing,
+                                            position: Duration(
+                                              milliseconds: value.round(),
+                                            ),
+                                          ),
+                                        );
+                                      },
                               ),
                             ),
-                            Text(_fmt(dur), style: const TextStyle(color: Colors.white70, fontSize: 12)),
+                            Text(
+                              _fmt(dur),
+                              style: const TextStyle(
+                                color: Colors.white70,
+                                fontSize: 12,
+                              ),
+                            ),
                           ],
                         ),
                       ),
@@ -994,16 +1460,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
 }
 
 class _SubChoice {
-  const _SubChoice.off()
-      : off = true,
-        embedded = null,
-        sidecar = null;
-  const _SubChoice.embedded(this.embedded)
-      : off = false,
-        sidecar = null;
-  const _SubChoice.sidecar(this.sidecar)
-      : off = false,
-        embedded = null;
+  const _SubChoice.off() : off = true, embedded = null, sidecar = null;
+  const _SubChoice.embedded(this.embedded) : off = false, sidecar = null;
+  const _SubChoice.sidecar(this.sidecar) : off = false, embedded = null;
 
   final bool off;
   final SubtitleTrack? embedded;

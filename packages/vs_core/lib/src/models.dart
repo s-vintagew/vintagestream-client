@@ -48,9 +48,9 @@ class MediaItem {
       marvelPhase: json['marvelPhase'] as String?,
       episodes: episodesRaw is List
           ? episodesRaw
-              .whereType<Map>()
-              .map((e) => Episode.fromJson(Map<String, dynamic>.from(e)))
-              .toList()
+                .whereType<Map>()
+                .map((e) => Episode.fromJson(Map<String, dynamic>.from(e)))
+                .toList()
           : const [],
     );
   }
@@ -133,6 +133,92 @@ class Library {
   }
 }
 
+class WatchRoomMember {
+  const WatchRoomMember({
+    required this.deviceId,
+    required this.name,
+    required this.isHost,
+    this.lastSeen,
+    this.positionMs,
+  });
+
+  final String deviceId;
+  final String name;
+  final bool isHost;
+  final int? lastSeen;
+  final int? positionMs;
+
+  factory WatchRoomMember.fromJson(Map<String, dynamic> json) {
+    return WatchRoomMember(
+      deviceId: (json['deviceId'] as String?) ?? '',
+      name: (json['name'] as String?) ?? 'Guest',
+      isHost: json['isHost'] == true,
+      lastSeen: _asInt(json['lastSeen']),
+      positionMs: _asInt(json['positionMs']),
+    );
+  }
+}
+
+class WatchRoom {
+  const WatchRoom({
+    required this.code,
+    required this.mediaId,
+    required this.title,
+    required this.hostDeviceId,
+    required this.playing,
+    required this.positionMs,
+    required this.updatedAt,
+    required this.syncAt,
+    required this.createdAt,
+    required this.members,
+    required this.memberCount,
+    required this.serverNow,
+    this.syncedDeviceId,
+  });
+
+  final String code;
+  final String mediaId;
+  final String title;
+  final String hostDeviceId;
+  final bool playing;
+  final int positionMs;
+  final int updatedAt;
+  final int syncAt;
+  final String? syncedDeviceId;
+  final int createdAt;
+  final List<WatchRoomMember> members;
+  final int memberCount;
+  final int serverNow;
+
+  factory WatchRoom.fromJson(Map<String, dynamic> json) {
+    final rawMembers = json['members'];
+    final members = rawMembers is List
+        ? rawMembers
+              .whereType<Map>()
+              .map(
+                (entry) =>
+                    WatchRoomMember.fromJson(Map<String, dynamic>.from(entry)),
+              )
+              .toList()
+        : const <WatchRoomMember>[];
+    return WatchRoom(
+      code: (json['code'] as String?) ?? '',
+      mediaId: (json['mediaId'] as String?) ?? '',
+      title: (json['title'] as String?) ?? '',
+      hostDeviceId: (json['hostDeviceId'] as String?) ?? '',
+      playing: json['playing'] == true,
+      positionMs: _asInt(json['positionMs']) ?? 0,
+      updatedAt: _asInt(json['updatedAt']) ?? 0,
+      syncAt: _asInt(json['syncAt']) ?? 0,
+      syncedDeviceId: json['syncedDeviceId'] as String?,
+      createdAt: _asInt(json['createdAt']) ?? 0,
+      members: members,
+      memberCount: _asInt(json['memberCount']) ?? members.length,
+      serverNow: _asInt(json['serverNow']) ?? 0,
+    );
+  }
+}
+
 class MobileUpdateInfo {
   const MobileUpdateInfo({
     required this.versionName,
@@ -152,7 +238,10 @@ class MobileUpdateInfo {
   final bool mandatory;
   final String? publishedAt;
 
-  factory MobileUpdateInfo.fromJson(Map<String, dynamic> json, {required Uri apkUrl}) {
+  factory MobileUpdateInfo.fromJson(
+    Map<String, dynamic> json, {
+    required Uri apkUrl,
+  }) {
     final remote = json['apkUrl'] as String?;
     return MobileUpdateInfo(
       versionName: (json['versionName'] as String?) ?? '',
@@ -241,9 +330,12 @@ class MediaMetadata {
       playMode: json['playMode'] as String?,
       subtitles: subs is List
           ? subs
-              .whereType<Map>()
-              .map((e) => SubtitleTrackInfo.fromJson(Map<String, dynamic>.from(e)))
-              .toList()
+                .whereType<Map>()
+                .map(
+                  (e) =>
+                      SubtitleTrackInfo.fromJson(Map<String, dynamic>.from(e)),
+                )
+                .toList()
           : const [],
     );
   }

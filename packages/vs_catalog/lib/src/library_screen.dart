@@ -3,6 +3,7 @@ import 'package:vs_core/vs_core.dart';
 import 'package:vs_ui/vs_ui.dart';
 
 import 'media_card.dart';
+import 'watch_together_screen.dart';
 
 typedef OpenMedia = void Function(MediaItem item);
 typedef OpenSettings = VoidCallback;
@@ -12,21 +13,26 @@ class LibraryScreen extends StatefulWidget {
   const LibraryScreen({
     super.key,
     required this.api,
+    required this.settings,
     required this.onOpenMedia,
     required this.onOpenSettings,
     required this.onOpenNetwork,
+    required this.onJoinedRoom,
   });
 
   final VintageStreamApi api;
+  final AppSettings settings;
   final OpenMedia onOpenMedia;
   final OpenSettings onOpenSettings;
   final OpenNetwork onOpenNetwork;
+  final void Function(WatchRoom room) onJoinedRoom;
 
   @override
   State<LibraryScreen> createState() => _LibraryScreenState();
 }
 
-class _LibraryScreenState extends State<LibraryScreen> with SingleTickerProviderStateMixin {
+class _LibraryScreenState extends State<LibraryScreen>
+    with SingleTickerProviderStateMixin {
   late final TabController _tabs;
   Library? _library;
   Object? _error;
@@ -44,6 +50,20 @@ class _LibraryScreenState extends State<LibraryScreen> with SingleTickerProvider
   void dispose() {
     _tabs.dispose();
     super.dispose();
+  }
+
+  Future<void> _openWatchTogether() async {
+    final room = await Navigator.of(context).push<WatchRoom>(
+      MaterialPageRoute(
+        builder: (_) => WatchTogetherScreen(
+          api: widget.api,
+          settings: widget.settings,
+          library: _library,
+        ),
+      ),
+    );
+    if (!mounted || room == null || room.mediaId.isEmpty) return;
+    widget.onJoinedRoom(room);
   }
 
   Future<void> _load() async {
@@ -71,12 +91,22 @@ class _LibraryScreenState extends State<LibraryScreen> with SingleTickerProvider
   Widget build(BuildContext context) {
     final library = _library;
     final searching = _query.trim().isNotEmpty;
-    final results = searching && library != null ? library.search(_query) : const <MediaItem>[];
+    final results = searching && library != null
+        ? library.search(_query)
+        : const <MediaItem>[];
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('VintageStream', style: TextStyle(fontWeight: FontWeight.w800)),
+        title: const Text(
+          'VintageStream',
+          style: TextStyle(fontWeight: FontWeight.w800),
+        ),
         actions: [
+          IconButton(
+            tooltip: 'Watch together',
+            onPressed: _openWatchTogether,
+            icon: const Icon(Icons.meeting_room_outlined),
+          ),
           IconButton(
             tooltip: 'Refresh',
             onPressed: _loading ? null : _load,
@@ -124,39 +154,41 @@ class _LibraryScreenState extends State<LibraryScreen> with SingleTickerProvider
         ),
       ),
       body: _loading
-          ? const Center(child: CircularProgressIndicator(color: VsTheme.brandRed))
+          ? const Center(
+              child: CircularProgressIndicator(color: VsTheme.brandRed),
+            )
           : _error != null
-              ? _ErrorPane(message: _error.toString(), onRetry: _load)
-              : searching
-                  ? _MediaGrid(
-                      items: results,
-                      urls: widget.api.urls,
-                      emptyLabel: 'No matches',
-                      showKind: true,
-                      onTap: widget.onOpenMedia,
-                    )
-                  : TabBarView(
-                      controller: _tabs,
-                      children: [
-                        _MediaGrid(
-                          items: library!.movies,
-                          urls: widget.api.urls,
-                          emptyLabel: 'No movies',
-                          onTap: widget.onOpenMedia,
-                        ),
-                        _MediaGrid(
-                          items: library.shows,
-                          urls: widget.api.urls,
-                          emptyLabel: 'No shows',
-                          onTap: widget.onOpenMedia,
-                        ),
-                        _MarvelPhasesView(
-                          items: library.marvel,
-                          urls: widget.api.urls,
-                          onTap: widget.onOpenMedia,
-                        ),
-                      ],
-                    ),
+          ? _ErrorPane(message: _error.toString(), onRetry: _load)
+          : searching
+          ? _MediaGrid(
+              items: results,
+              urls: widget.api.urls,
+              emptyLabel: 'No matches',
+              showKind: true,
+              onTap: widget.onOpenMedia,
+            )
+          : TabBarView(
+              controller: _tabs,
+              children: [
+                _MediaGrid(
+                  items: library!.movies,
+                  urls: widget.api.urls,
+                  emptyLabel: 'No movies',
+                  onTap: widget.onOpenMedia,
+                ),
+                _MediaGrid(
+                  items: library.shows,
+                  urls: widget.api.urls,
+                  emptyLabel: 'No shows',
+                  onTap: widget.onOpenMedia,
+                ),
+                _MarvelPhasesView(
+                  items: library.marvel,
+                  urls: widget.api.urls,
+                  onTap: widget.onOpenMedia,
+                ),
+              ],
+            ),
     );
   }
 }
@@ -175,7 +207,9 @@ class _MarvelPhasesView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (items.isEmpty) {
-      return const Center(child: Text('No Marvel titles', style: TextStyle(color: VsTheme.muted)));
+      return const Center(
+        child: Text('No Marvel titles', style: TextStyle(color: VsTheme.muted)),
+      );
     }
 
     final byPhase = <String, List<MediaItem>>{};
@@ -241,7 +275,10 @@ class _MarvelPhasesView extends StatelessWidget {
                   final item = group.items[i];
                   return MediaCard(
                     item: item,
-                    posterUrl: urls.resolvePoster(item.posterPath, fallbackId: item.id),
+                    posterUrl: urls.resolvePoster(
+                      item.posterPath,
+                      fallbackId: item.id,
+                    ),
                     showKind: true,
                     onTap: () => onTap(item),
                   );
@@ -308,7 +345,9 @@ class _MediaGrid extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (items.isEmpty) {
-      return Center(child: Text(emptyLabel, style: const TextStyle(color: VsTheme.muted)));
+      return Center(
+        child: Text(emptyLabel, style: const TextStyle(color: VsTheme.muted)),
+      );
     }
     return GridView.builder(
       padding: const EdgeInsets.fromLTRB(12, 12, 12, 24),
@@ -348,7 +387,11 @@ class _ErrorPane extends StatelessWidget {
           children: [
             const Icon(Icons.cloud_off, size: 40, color: VsTheme.muted),
             const SizedBox(height: 12),
-            Text(message, textAlign: TextAlign.center, style: const TextStyle(color: VsTheme.muted)),
+            Text(
+              message,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: VsTheme.muted),
+            ),
             const SizedBox(height: 16),
             FilledButton(
               onPressed: onRetry,
