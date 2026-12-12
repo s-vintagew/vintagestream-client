@@ -1,5 +1,7 @@
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'device_identity.dart';
+
 class AppSettings {
   AppSettings(this._prefs);
 
@@ -9,6 +11,8 @@ class AppSettings {
   /// Public GitHub repo whose Releases host the Android APK (source of truth for OTA).
   static const defaultUpdateRepo = 's-vintagew/vintagestream-client';
   static const _baseUrlKey = 'base_url';
+  static const _deviceIdKey = 'device_id';
+  static const _displayNameKey = 'display_name';
   static const _updateRepoKey = 'update_repo';
   static const _edgeGesturesKey = 'player_edge_gestures';
   static const _recentStreamsKey = 'recent_network_streams';
@@ -33,7 +37,56 @@ class AppSettings {
 
   static Future<AppSettings> open() async {
     final prefs = await SharedPreferences.getInstance();
-    return AppSettings(prefs);
+    final settings = AppSettings(prefs);
+    await settings.ensureDeviceId();
+    await settings.ensureDisplayName();
+    return settings;
+  }
+
+  /// Generated once per install. Empty only before [ensureDeviceId].
+  String get deviceId {
+    final value = _prefs.getString(_deviceIdKey);
+    if (value != null && value.length >= 8) return value;
+    return '';
+  }
+
+  Future<String> ensureDeviceId() async {
+    final existing = deviceId;
+    if (existing.isNotEmpty) return existing;
+    final id = generateDeviceId();
+    await _prefs.setString(_deviceIdKey, id);
+    return id;
+  }
+
+  /// Name shown to other people in a watch room.
+  String get displayName {
+    final stored = _prefs.getString(_displayNameKey)?.trim() ?? '';
+    final fallback = deviceId.isEmpty
+        ? 'Guest'
+        : generatedDisplayName(deviceId);
+    if (stored.isEmpty) return fallback;
+    return cleanDisplayName(stored, fallback: fallback);
+  }
+
+  Future<String> ensureDisplayName() async {
+    final stored = _prefs.getString(_displayNameKey)?.trim() ?? '';
+    final fallback = deviceId.isEmpty
+        ? 'Guest'
+        : generatedDisplayName(deviceId);
+    final next = cleanDisplayName(stored, fallback: fallback);
+    if (stored != next) {
+      await _prefs.setString(_displayNameKey, next);
+    }
+    return next;
+  }
+
+  Future<String> setDisplayName(String name) async {
+    final fallback = deviceId.isEmpty
+        ? 'Guest'
+        : generatedDisplayName(deviceId);
+    final next = cleanDisplayName(name, fallback: fallback);
+    await _prefs.setString(_displayNameKey, next);
+    return next;
   }
 
   /// Empty until the user saves a server URL. No built-in default host.
@@ -126,7 +179,9 @@ class AppSettings {
 
   String get videoFitMode {
     final value = _prefs.getString(_videoFitKey);
-    if (value == videoFitCrop || value == videoFitStretch || value == videoFitFit) {
+    if (value == videoFitCrop ||
+        value == videoFitStretch ||
+        value == videoFitFit) {
       return value!;
     }
     return defaultVideoFit;

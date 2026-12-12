@@ -1,7 +1,7 @@
 name: vintagestream_client
 description: VintageStream client — direct play via libmpv.
 publish_to: none
-version: 0.2.0+2
+version: 0.3.0+3
 
 environment:
   sdk: ^3.14.0

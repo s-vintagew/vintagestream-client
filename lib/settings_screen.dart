@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:vs_core/vs_core.dart';
 import 'package:vs_ui/vs_ui.dart';
@@ -22,10 +23,13 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen> {
   late final TextEditingController _serverController;
   late final TextEditingController _repoController;
+  late final TextEditingController _nameController;
   late bool _edgeGestures;
   String _versionLabel = '';
+  String _deviceId = '';
   var _checkingUpdate = false;
   var _savingServer = false;
+  var _savingName = false;
   String? _serverMessage;
 
   @override
@@ -33,6 +37,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     super.initState();
     _serverController = TextEditingController(text: widget.settings.baseUrl);
     _repoController = TextEditingController(text: widget.settings.updateRepo);
+    _nameController = TextEditingController(text: widget.settings.displayName);
+    _deviceId = widget.settings.deviceId;
     _edgeGestures = widget.settings.playerEdgeGestures;
     PackageInfo.fromPlatform().then((info) {
       if (!mounted) return;
@@ -44,7 +50,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void dispose() {
     _serverController.dispose();
     _repoController.dispose();
+    _nameController.dispose();
     super.dispose();
+  }
+
+  Future<void> _saveDisplayName() async {
+    setState(() => _savingName = true);
+    try {
+      final saved = await widget.settings.setDisplayName(_nameController.text);
+      if (!mounted) return;
+      _nameController.text = saved;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Display name saved as $saved')));
+    } finally {
+      if (mounted) setState(() => _savingName = false);
+    }
+  }
+
+  Future<void> _copyDeviceId() async {
+    if (_deviceId.isEmpty) return;
+    await Clipboard.setData(ClipboardData(text: _deviceId));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('Device ID copied')));
   }
 
   Future<void> _saveServerUrl() async {
@@ -89,7 +118,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          const Text('Server URL', style: TextStyle(fontWeight: FontWeight.w700)),
+          const Text(
+            'Server URL',
+            style: TextStyle(fontWeight: FontWeight.w700),
+          ),
           const SizedBox(height: 8),
           TextField(
             controller: _serverController,
@@ -106,13 +138,74 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           if (_serverMessage != null) ...[
             const SizedBox(height: 8),
-            Text(_serverMessage!, style: const TextStyle(color: VsTheme.brandRed)),
+            Text(
+              _serverMessage!,
+              style: const TextStyle(color: VsTheme.brandRed),
+            ),
           ],
           const SizedBox(height: 12),
           FilledButton(
             onPressed: _savingServer ? null : _saveServerUrl,
             style: FilledButton.styleFrom(backgroundColor: VsTheme.brandRed),
             child: Text(_savingServer ? 'Saving…' : 'Save Server URL'),
+          ),
+          const SizedBox(height: 28),
+          const Text(
+            'Watch together',
+            style: TextStyle(fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 8),
+          const Text(
+            'This name is what other people see in a room.',
+            style: TextStyle(color: VsTheme.muted, height: 1.35),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _nameController,
+            textCapitalization: TextCapitalization.words,
+            maxLength: 32,
+            decoration: const InputDecoration(
+              labelText: 'Display name',
+              counterText: '',
+            ),
+          ),
+          const SizedBox(height: 12),
+          OutlinedButton(
+            onPressed: _savingName ? null : _saveDisplayName,
+            child: Text(_savingName ? 'Saving…' : 'Save display name'),
+          ),
+          const SizedBox(height: 20),
+          const Text(
+            'Device ID',
+            style: TextStyle(fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 8),
+          const Text(
+            'Generated for this install and used to join rooms. It cannot be changed.',
+            style: TextStyle(color: VsTheme.muted, height: 1.35),
+          ),
+          const SizedBox(height: 8),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
+            decoration: BoxDecoration(
+              color: VsTheme.card,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: SelectableText(
+              _deviceId.isEmpty ? 'Generating…' : _deviceId,
+              style: const TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 13,
+                height: 1.4,
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          OutlinedButton.icon(
+            onPressed: _deviceId.isEmpty ? null : _copyDeviceId,
+            icon: const Icon(Icons.copy, size: 18),
+            label: const Text('Copy device ID'),
           ),
           const SizedBox(height: 28),
           const Text('Player', style: TextStyle(fontWeight: FontWeight.w700)),
@@ -130,7 +223,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
             onChanged: _toggleEdgeGestures,
           ),
           const SizedBox(height: 20),
-          const Text('Update repo (GitHub)', style: TextStyle(fontWeight: FontWeight.w700)),
+          const Text(
+            'Update repo (GitHub)',
+            style: TextStyle(fontWeight: FontWeight.w700),
+          ),
           const SizedBox(height: 8),
           TextField(
             controller: _repoController,
@@ -157,7 +253,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
             child: const Text('Save update repo'),
           ),
           const SizedBox(height: 24),
-          const Text('App updates', style: TextStyle(fontWeight: FontWeight.w700)),
+          const Text(
+            'App updates',
+            style: TextStyle(fontWeight: FontWeight.w700),
+          ),
           const SizedBox(height: 8),
           Text(
             _versionLabel.isEmpty ? 'Version …' : 'Installed $_versionLabel',
@@ -175,7 +274,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ? const SizedBox(
                     width: 16,
                     height: 16,
-                    child: CircularProgressIndicator(strokeWidth: 2, color: VsTheme.brandRed),
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: VsTheme.brandRed,
+                    ),
                   )
                 : const Icon(Icons.system_update),
             label: Text(_checkingUpdate ? 'Checking…' : 'Check for updates'),

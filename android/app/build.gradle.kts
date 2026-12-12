@@ -13,6 +13,16 @@ if (hasReleaseKeystore) {
     keystoreProperties.load(FileInputStream(keystorePropertiesFile))
 }
 
+// Local scripts/build_apk.sh sets trialBuild=true in the rsync copy only.
+// GitHub Actions never sets it, so release assets stay on the OTA applicationId.
+val trialBuild = (findProperty("trialBuild") as String?) == "true"
+val appId = if (trialBuild) {
+    "org.vintagewizard.vintagestream_mobile.trial"
+} else {
+    "org.vintagewizard.vintagestream_mobile"
+}
+val appLabel = if (trialBuild) "VS Trial" else "VintageStream"
+
 android {
     namespace = "org.vintagewizard.vintagestream_mobile"
     compileSdk = flutter.compileSdkVersion
@@ -26,7 +36,8 @@ android {
     }
 
     defaultConfig {
-        applicationId = "org.vintagewizard.vintagestream_mobile"
+        applicationId = appId
+        manifestPlaceholders["appLabel"] = appLabel
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         multiDexEnabled = true

@@ -15,7 +15,8 @@ UPDATE_REPO="${UPDATE_REPO:-s-vintagew/vintagestream-client}"
 NOTES="${UPDATE_NOTES:-}"
 SKIP_GITHUB="${SKIP_GITHUB:-0}"
 
-"$ROOT/scripts/build_apk.sh"
+# Emergency publishes must keep the GitHub applicationId, not the trial id.
+TRIAL=0 "$ROOT/scripts/build_apk.sh"
 
 APK="$ROOT/dist/VintageStream.apk"
 if [[ ! -f "$APK" ]]; then

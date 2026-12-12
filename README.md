@@ -80,13 +80,17 @@ Default update repo: `s-vintagew/vintagestream-client` (changeable in Settings).
 
 Bump `version:` in `pubspec.yaml` before merging when you want a new OTA build. Required repo secrets: `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_PASSWORD`, `ANDROID_KEY_ALIAS`. See `../VINTAGESTREAM_CLIENT_RELEASE.md`.
 
-**Local** (path with spaces → rsync to `~/development/vintagestream-client`):
+**Local trial** (path with spaces → rsync to `~/development/vintagestream-client`):
 
 ```bash
 ./scripts/build_apk.sh
-# → dist/VintageStream.apk
+# → dist/VintageStream-trial.apk
+# applicationId org.vintagewizard.vintagestream_mobile.trial
+# launcher name "VS Trial" — installs beside the GitHub release
 # Needs android/key.properties + upload keystore for a release-signed APK
 ```
+
+`TRIAL=0 ./scripts/build_apk.sh` builds the release applicationId (`dist/VintageStream.apk`). `publish_apk.sh` does that. GitHub Actions never sets `trialBuild`.
 
 Manual GitHub publish (emergency):
 
@@ -96,4 +100,4 @@ Manual GitHub publish (emergency):
 
 ## Package name
 
-Dart package: `vintagestream_client`. Android `applicationId` stays `org.vintagewizard.vintagestream_mobile` so existing installs keep receiving OTA updates.
+Dart package: `vintagestream_client`. GitHub release `applicationId` stays `org.vintagewizard.vintagestream_mobile` so existing installs keep receiving OTA updates. Local trial builds use `org.vintagewizard.vintagestream_mobile.trial`.

@@ -40,7 +40,9 @@ class _VintageStreamAppState extends State<VintageStreamApp> {
   void initState() {
     super.initState();
     _syncApiFromSettings();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _maybeCheckLaunchUpdate());
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _maybeCheckLaunchUpdate(),
+    );
   }
 
   void _syncApiFromSettings() {
@@ -87,7 +89,10 @@ class _VintageStreamAppState extends State<VintageStreamApp> {
       MaterialPageRoute(
         builder: (_) => Scaffold(
           appBar: AppBar(
-            title: const Text('Network stream', style: TextStyle(fontWeight: FontWeight.w800)),
+            title: const Text(
+              'Network stream',
+              style: TextStyle(fontWeight: FontWeight.w800),
+            ),
           ),
           body: NetworkStreamScreen(
             settings: widget.settings,
@@ -99,6 +104,10 @@ class _VintageStreamAppState extends State<VintageStreamApp> {
   }
 
   void _play(String mediaId, String title) {
+    _openPlayer(mediaId, title);
+  }
+
+  void _openPlayer(String mediaId, String title, {String? roomCode}) {
     final api = _api;
     if (api == null) return;
     _navKey.currentState?.push(
@@ -110,6 +119,7 @@ class _VintageStreamAppState extends State<VintageStreamApp> {
           progress: widget.progress,
           settings: widget.settings,
           enableEdgeGestures: widget.settings.playerEdgeGestures,
+          roomCode: roomCode,
         ),
       ),
     );
@@ -131,6 +141,25 @@ class _VintageStreamAppState extends State<VintageStreamApp> {
     );
   }
 
+  Future<void> _watchTogether(String mediaId, String title) async {
+    final api = _api;
+    if (api == null) {
+      throw ApiException('Set a server URL before starting a room.');
+    }
+    final name = await widget.settings.ensureDisplayName();
+    final room = await api.createWatchRoom(
+      mediaId: mediaId,
+      title: title,
+      deviceId: widget.settings.deviceId,
+      name: name,
+    );
+    _openPlayer(
+      room.mediaId.isEmpty ? mediaId : room.mediaId,
+      room.title.isEmpty ? title : room.title,
+      roomCode: room.code,
+    );
+  }
+
   void _openMedia(MediaItem media) {
     final api = _api;
     if (api == null) return;
@@ -140,6 +169,7 @@ class _VintageStreamAppState extends State<VintageStreamApp> {
           media: media,
           urls: api.urls,
           onPlay: _play,
+          onWatchTogether: _watchTogether,
         ),
       ),
     );
@@ -167,9 +197,17 @@ class _VintageStreamAppState extends State<VintageStreamApp> {
           : LibraryScreen(
               key: ValueKey(api.urls.baseUrl),
               api: api,
+              settings: widget.settings,
               onOpenMedia: _openMedia,
               onOpenSettings: _openSettings,
               onOpenNetwork: _openNetwork,
+              onJoinedRoom: (room) {
+                _openPlayer(
+                  room.mediaId,
+                  room.title.isEmpty ? 'Watch together' : room.title,
+                  roomCode: room.code,
+                );
+              },
             ),
     );
   }

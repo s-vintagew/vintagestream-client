@@ -2,21 +2,54 @@ import 'package:flutter/material.dart';
 import 'package:vs_core/vs_core.dart';
 
 import 'download.dart';
+
 import 'package:vs_ui/vs_ui.dart';
 
-class ShowDetailsScreen extends StatelessWidget {
+class ShowDetailsScreen extends StatefulWidget {
   const ShowDetailsScreen({
     super.key,
     required this.media,
     required this.urls,
     required this.onPlay,
+    required this.onWatchTogether,
   });
 
   final MediaItem media;
   final StreamUrls urls;
   final void Function(String mediaId, String title) onPlay;
+  final Future<void> Function(String mediaId, String title) onWatchTogether;
+
+  @override
+  State<ShowDetailsScreen> createState() => _ShowDetailsScreenState();
+}
+
+class _ShowDetailsScreenState extends State<ShowDetailsScreen> {
+  String? _busyId;
+  String? _roomError;
+
+  MediaItem get media => widget.media;
+  StreamUrls get urls => widget.urls;
+  void Function(String mediaId, String title) get onPlay => widget.onPlay;
 
   bool get _isShow => media.isShow;
+
+  Future<void> _startRoom(String mediaId, String title) async {
+    if (_busyId != null) return;
+    setState(() {
+      _busyId = mediaId;
+      _roomError = null;
+    });
+    try {
+      await widget.onWatchTogether(mediaId, title);
+    } catch (err) {
+      if (!mounted) return;
+      setState(() {
+        _roomError = err is ApiException ? err.message : err.toString();
+      });
+    } finally {
+      if (mounted) setState(() => _busyId = null);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -91,40 +124,89 @@ class ShowDetailsScreen extends StatelessWidget {
               ),
             ),
           ),
+          if (_roomError != null)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                child: Text(
+                  _roomError!,
+                  style: const TextStyle(color: VsTheme.brandRed, height: 1.35),
+                ),
+              ),
+            ),
           if (!_isShow)
             SliverToBoxAdapter(
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
-                child: Row(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Expanded(
-                      child: FilledButton.icon(
-                        onPressed: () => onPlay(media.id, media.title),
-                        style: FilledButton.styleFrom(
-                          backgroundColor: Colors.white,
-                          foregroundColor: Colors.black,
-                          padding: const EdgeInsets.symmetric(vertical: 14),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: FilledButton.icon(
+                            onPressed: () => onPlay(media.id, media.title),
+                            style: FilledButton.styleFrom(
+                              backgroundColor: Colors.white,
+                              foregroundColor: Colors.black,
+                              padding: const EdgeInsets.symmetric(vertical: 14),
+                            ),
+                            icon: const Icon(Icons.play_arrow),
+                            label: const Text(
+                              'Play',
+                              style: TextStyle(fontWeight: FontWeight.w700),
+                            ),
+                          ),
                         ),
-                        icon: const Icon(Icons.play_arrow),
-                        label: const Text('Play', style: TextStyle(fontWeight: FontWeight.w700)),
-                      ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            onPressed: () => downloadMedia(
+                              context,
+                              urls: urls,
+                              mediaId: media.id,
+                              title: media.title,
+                            ),
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: Colors.white,
+                              side: const BorderSide(color: Colors.white24),
+                              padding: const EdgeInsets.symmetric(vertical: 14),
+                            ),
+                            icon: const Icon(Icons.download),
+                            label: const Text(
+                              'Download',
+                              style: TextStyle(fontWeight: FontWeight.w700),
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        onPressed: () => downloadMedia(
-                          context,
-                          urls: urls,
-                          mediaId: media.id,
-                          title: media.title,
+                    const SizedBox(height: 12),
+                    FilledButton.icon(
+                      onPressed: _busyId == null
+                          ? () => _startRoom(media.id, media.title)
+                          : null,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: VsTheme.brandRed,
+                        foregroundColor: Colors.white,
+                        disabledBackgroundColor: VsTheme.brandRed.withValues(
+                          alpha: 0.45,
                         ),
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: Colors.white,
-                          side: const BorderSide(color: Colors.white24),
-                          padding: const EdgeInsets.symmetric(vertical: 14),
-                        ),
-                        icon: const Icon(Icons.download),
-                        label: const Text('Download', style: TextStyle(fontWeight: FontWeight.w700)),
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                      ),
+                      icon: _busyId == media.id
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(Icons.groups),
+                      label: Text(
+                        _busyId == media.id ? 'Starting…' : 'Watch together',
+                        style: const TextStyle(fontWeight: FontWeight.w700),
                       ),
                     ),
                   ],
@@ -136,9 +218,12 @@ class ShowDetailsScreen extends StatelessWidget {
               itemCount: media.episodes.length,
               itemBuilder: (context, index) {
                 final ep = media.episodes[index];
+                final title = '${media.title} · ${ep.label}';
                 return _EpisodeTile(
                   episode: ep,
-                  onPlay: () => onPlay(ep.id, '${media.title} · ${ep.label}'),
+                  busy: _busyId == ep.id,
+                  onPlay: () => onPlay(ep.id, title),
+                  onWatchTogether: () => _startRoom(ep.id, title),
                   onDownload: () => downloadMedia(
                     context,
                     urls: urls,
@@ -155,19 +240,30 @@ class ShowDetailsScreen extends StatelessWidget {
                   padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
                   child: Text(
                     'Season $season',
-                    style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                    style: const TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
                 ),
               ),
               SliverList.builder(
-                itemCount: media.episodes.where((e) => e.season == season).length,
+                itemCount: media.episodes
+                    .where((e) => e.season == season)
+                    .length,
                 itemBuilder: (context, index) {
-                  final eps = media.episodes.where((e) => e.season == season).toList()
-                    ..sort((a, b) => (a.episode ?? 0).compareTo(b.episode ?? 0));
+                  final eps =
+                      media.episodes.where((e) => e.season == season).toList()
+                        ..sort(
+                          (a, b) => (a.episode ?? 0).compareTo(b.episode ?? 0),
+                        );
                   final ep = eps[index];
+                  final title = '${media.title} · ${ep.label}';
                   return _EpisodeTile(
                     episode: ep,
-                    onPlay: () => onPlay(ep.id, '${media.title} · ${ep.label}'),
+                    busy: _busyId == ep.id,
+                    onPlay: () => onPlay(ep.id, title),
+                    onWatchTogether: () => _startRoom(ep.id, title),
                     onDownload: () => downloadMedia(
                       context,
                       urls: urls,
@@ -200,7 +296,11 @@ class _Chip extends StatelessWidget {
       ),
       child: Text(
         label,
-        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: VsTheme.muted),
+        style: const TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w600,
+          color: VsTheme.muted,
+        ),
       ),
     );
   }
@@ -209,12 +309,16 @@ class _Chip extends StatelessWidget {
 class _EpisodeTile extends StatelessWidget {
   const _EpisodeTile({
     required this.episode,
+    required this.busy,
     required this.onPlay,
+    required this.onWatchTogether,
     required this.onDownload,
   });
 
   final Episode episode;
+  final bool busy;
   final VoidCallback onPlay;
+  final VoidCallback onWatchTogether;
   final VoidCallback onDownload;
 
   @override
@@ -236,7 +340,23 @@ class _EpisodeTile extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           IconButton(
+            tooltip: 'Watch together',
+            visualDensity: VisualDensity.compact,
+            onPressed: busy ? null : onWatchTogether,
+            icon: busy
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: VsTheme.brandRed,
+                    ),
+                  )
+                : const Icon(Icons.groups_outlined, color: VsTheme.brandRed),
+          ),
+          IconButton(
             tooltip: 'Download',
+            visualDensity: VisualDensity.compact,
             onPressed: onDownload,
             icon: const Icon(Icons.download_outlined, color: VsTheme.muted),
           ),
